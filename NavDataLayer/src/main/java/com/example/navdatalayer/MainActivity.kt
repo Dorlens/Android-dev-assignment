@@ -402,6 +402,12 @@ private fun CenteredMessage(content: @Composable () -> Unit) {
  * @param planetId the id passed in the nav key.
  * @param onBack   invoked when the user taps "Back to list".
  */
+sealed interface DetailUiState {
+    data object Loading : DetailUiState                   // suspend load still running
+    data object NotFound : DetailUiState                  // load finished; id matched nothing
+    data class Success(val planet: Item) : DetailUiState // load finished; planet in hand
+}
+
 @Composable
 fun PlanetDetailScreen(
     planetId: Int,
@@ -411,37 +417,45 @@ fun PlanetDetailScreen(
     repo: PlanetRepository = remember { InMemoryPlanetRepository() },
 ) {
     Log.d("LT", "Entered PlanetDetailScreen")
-    // Local load state. `loading` starts true; `planet` is filled once the
-    // suspend call returns (or stays null if the id wasn't found).
-    var loading by remember { mutableStateOf(true) }
-    var planet by remember { mutableStateOf<Item?>(null) }
+
+    // C4 — ONE state var replaces the loading/planet pair.
+    var state by remember { mutableStateOf<DetailUiState>(DetailUiState.Loading) }
 
     // LaunchedEffect runs the suspend load when the screen appears (and re-runs if
     // planetId changes). This is the detail screen's own little "Loading" state.
     LaunchedEffect(planetId) {
-        loading = true
-        planet = repo.planet(planetId)     // suspend call into the data layer
-        loading = false
+        state = DetailUiState.Loading
+        state = repo.planet(planetId)                  // suspend call into the data layer...
+            ?.let { DetailUiState.Success(it) }        // ...non-null -> Success carrying the planet
+            ?: DetailUiState.NotFound                  // ...null -> NotFound
     }
 
     Column(modifier = modifier.fillMaxSize().padding(16.dp)) {
-        when {
+        // `when (val s = state)` captures the delegated var into a plain val so the
+        // compiler can smart-cast `s` inside each branch (a `by`-delegated property
+        // can't be smart-cast directly) — and the `when` must cover every subtype.
+        //
+        // Why is the planet!! from the old code now gone for good? Because the
+        // planet now lives inside the `Success` data class. The compiler guarantees
+        // that inside the `is DetailUiState.Success` branch, `s` is smart-cast
+        // to that type, so `s.planet` is non-null by definition. No manual
+        // null-checks or bang-bangs required.
+        when (val s = state) {
             // Detail's own loading state — small and self-contained.
-            loading -> CenteredMessage {
+            is DetailUiState.Loading -> CenteredMessage {
                 CircularProgressIndicator()
                 Spacer(modifier = Modifier.height(12.dp))
                 Text("Loading planet…", style = MaterialTheme.typography.bodyMedium)
             }
 
             // The id resolved to a real planet — show its details.
-            planet != null -> {
-                val p = planet!!                            // safe: guarded by the branch condition
-                Text(p.title, style = MaterialTheme.typography.headlineSmall)
+            is DetailUiState.Success -> {
+                Text(s.planet.title, style = MaterialTheme.typography.headlineSmall)
                 Spacer(modifier = Modifier.height(8.dp))
-                Text(p.blurb, style = MaterialTheme.typography.bodyLarge)
+                Text(s.planet.blurb, style = MaterialTheme.typography.bodyLarge)
                 Spacer(modifier = Modifier.height(16.dp))
                 Text(
-                    "Fun fact: ${p.fact}",
+                    "Fun fact: ${s.planet.fact}",
                     style = MaterialTheme.typography.bodyMedium,
                 )
                 Spacer(modifier = Modifier.height(24.dp))
@@ -449,7 +463,7 @@ fun PlanetDetailScreen(
             }
 
             // The id matched no planet — a graceful "not found" state.
-            else -> {
+            is DetailUiState.NotFound -> {
                 Text("Planet not found", style = MaterialTheme.typography.titleMedium)
                 Spacer(modifier = Modifier.height(16.dp))
                 Button(onClick = onBack) { Text("Back to list") }

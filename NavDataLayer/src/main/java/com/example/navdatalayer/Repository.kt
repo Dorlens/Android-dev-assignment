@@ -29,6 +29,7 @@ package com.example.navdatalayer
 // --- Coroutines / Flow imports -----------------------------------------------
 import kotlinx.coroutines.delay                       // suspends a coroutine for a time, WITHOUT blocking a thread
 import kotlinx.coroutines.flow.Flow                   // a cold, asynchronous stream of values over time
+import kotlinx.coroutines.flow.emitAll                // forwards every value of another Flow into this one
 import kotlinx.coroutines.flow.flow                   // builder that emits values into a Flow (flow { emit(...) })
 
 // ===========================================================================
@@ -81,6 +82,10 @@ internal val sampleCategories = listOf(
 // The planets. Each one's `categoryId` ties it back to a Category (1 = Rocky,
 // 2 = Gas Giant). In a real app these rows would come from a database table or
 // a JSON response — see the RoomPlanetRepository / RetrofitPlanetRepository notes.
+//
+// C1 — We add Uranus and Neptune here. No screens or ViewModels change because
+// they only observe the repository's output; adding data at the source propagates
+// automatically through the layers.
 internal val samplePlanets = listOf(
     Item(1, 1, "Mercury", "The smallest planet and the closest to the Sun.",
         "A year on Mercury is just 88 Earth days, but a single day lasts 176."),
@@ -94,6 +99,10 @@ internal val samplePlanets = listOf(
         "Jupiter's Great Red Spot is a storm wider than the entire Earth."),
     Item(6, 2, "Saturn", "The ringed gas giant, second largest in the system.",
         "Saturn is so light it would float in water — if you found a big enough tub."),
+    Item(7, 2, "Uranus", "The sideways planet, an ice giant with a faint ring system.",
+        "Uranus spins on its side, with an axial tilt of 98 degrees."),
+    Item(8, 2, "Neptune", "The windiest world, a blue gas giant far from the Sun.",
+        "Neptune has the strongest winds in the solar system, reaching 2,100 km/h."),
 )
 
 // Resolve a Category by id. Used only by screens that already received an Item
@@ -149,7 +158,12 @@ interface PlanetRepository {
  * ViewModel and every screen — is written against [PlanetRepository] and is
  * completely unaware that the data happens to be a fixed Kotlin list.
  */
-class InMemoryPlanetRepository : PlanetRepository {
+// A compile-checked switch for the demo modes (no stringly-typed "ok"/"error").
+enum class Simulate { OK, EMPTY, ERROR }
+
+class InMemoryPlanetRepository(
+    private val simulate: Simulate = Simulate.OK,   // default: behave normally
+) : PlanetRepository {
 
     // Tunable fake latency so Loading/Detail-loading states are observable.
     private val fakeLatencyMillis = 1_200L
@@ -176,11 +190,16 @@ class InMemoryPlanetRepository : PlanetRepository {
      */
     override fun planets(): Flow<List<Item>> = flow {
         delay(fakeLatencyMillis)            // pretend we're hitting a disk/network — makes Loading visible
-        emit(samplePlanets)                 // push the list to whoever is collecting (the ViewModel)
-        // To DEMONSTRATE the Empty UI state instead, swap the line above for:
-        //     emit(emptyList())
-        // To DEMONSTRATE the Error UI state, throw here:
-        //     throw IllegalStateException("Simulated data-source failure")
+        // C2 — Branch on the simulation mode.
+        // Note on Retry in ERROR mode: tapping Retry will trigger a fresh collection,
+        // but since 'simulate' is hardcoded to ERROR in the constructor, the flow
+        // will always throw the exception again. It can never succeed until the
+        // repository is reconstructed with a different mode.
+        when (simulate) {
+            Simulate.OK    -> emit(samplePlanets)
+            Simulate.EMPTY -> emit(emptyList())      // -> the UI's Empty state
+            Simulate.ERROR -> throw IllegalStateException("Simulated data-source failure") // -> Error + Retry
+        }
     }
 
     /**
@@ -220,3 +239,32 @@ class InMemoryPlanetRepository : PlanetRepository {
 // Swapping it in (MainActivity):
 //   PlanetsViewModel(repo = RoomPlanetRepository(dao))      // instead of InMemoryPlanetRepository()
 // ===========================================================================
+
+/**
+ * C3 — A flaky repository that fails on the first collection attempt.
+ *
+ * Why does Retry reach the flaky code again? Because `planets()` returns a COLD
+ * flow. Calling `retry()` in the ViewModel triggers `observePlanets()`, which
+ * calls `repo.planets()` again. Since it's a cold flow, the block inside `flow { ... }`
+ * starts from the top on every collection — incrementing `attempts` and
+ * hitting the `if (attempts == 1)` logic each time it's reconstructed.
+ */
+class FlakyPlanetRepository(
+    // Explicitly OK — don't inherit whatever demo mode C2 left as the default.
+    private val wrapped: PlanetRepository = InMemoryPlanetRepository(Simulate.OK),
+) : PlanetRepository {
+    private var attempts = 0                       // how many times planets() has been collected
+
+    override fun planets(): Flow<List<Item>> = flow {
+        attempts++                                  // the flow body runs on EVERY collection (cold flow)
+        if (attempts == 1) {
+            delay(800)                              // a little fake latency before failing
+            throw IllegalStateException("Network hiccup — try again")  // first try always fails
+        }
+        emitAll(wrapped.planets())                  // afterwards: defer to the real repository
+    }
+
+    // Required by the interface. Note: the app never actually calls THIS delegate —
+    // PlanetDetailScreen builds its OWN InMemoryPlanetRepository (you'll see it in C4).
+    override suspend fun planet(id: Int): Item? = wrapped.planet(id)
+}

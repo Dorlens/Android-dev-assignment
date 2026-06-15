@@ -68,6 +68,7 @@ import androidx.compose.material3.Text                      // draws text
 
 // --- Compose runtime / tooling imports ---------------------------------------
 import androidx.compose.runtime.Composable                  // marks a function as emitting UI
+import androidx.compose.runtime.LaunchedEffect              // runs a side effect when entering composition
 import androidx.compose.runtime.getValue                    // enables `by` delegation when reading State
 import androidx.compose.runtime.mutableStateOf              // creates an observable State holder
 import androidx.compose.runtime.saveable.rememberSaveable   // remember that ALSO survives rotation/process death
@@ -77,6 +78,7 @@ import androidx.compose.ui.tooling.preview.Preview          // enables @Preview 
 import androidx.compose.ui.tooling.preview.PreviewParameter  // feeds a value into a preview parameter
 import androidx.compose.ui.tooling.preview.PreviewParameterProvider // supplies the SET of preview values
 import androidx.compose.ui.unit.dp                          // density-independent pixel unit (e.g. 16.dp)
+import androidx.compose.ui.Alignment                         // for verticalAlignment in Rows
 
 // --- AndroidX Lifecycle (ViewModel) imports — THE CONCEPT --------------------
 import androidx.lifecycle.compose.collectAsStateWithLifecycle // collects a StateFlow into Compose State, lifecycle-aware
@@ -291,15 +293,13 @@ fun AppNavigation(modifier: Modifier = Modifier) {
         entryProvider = entryProvider {
             // LEVEL 1 — when CategoriesKey is on top, show the list of categories.
             entry<CategoriesKey> {
-                CategoriesScreen(
+                CategoriesRoute(
                     categories = sampleCategories,
+                    // Pass the SHARED ViewModel so the first screen can show the
+                    // total count of favorited planets.
+                    favoritesViewModel = favoritesViewModel,
                     // Tapping a category pushes an ItemsKey carrying THAT category's
                     // id, navigating forward to its list of planets.
-                    // THE JUMP — how a tap reaches the next screen: this line does NOT name a
-                    // screen, it just ADDS A KEY to the back stack. NavDisplay then matches that
-                    // key by its TYPE to the matching entry<...> { } block above and runs it; the
-                    // id inside the key only chooses WHICH data that screen shows, not WHICH screen
-                    // — so every key of this type lands on the same entry block.
                     onOpen = { categoryId -> backStack.add(ItemsKey(categoryId)) }
                 )
             }
@@ -314,7 +314,8 @@ fun AppNavigation(modifier: Modifier = Modifier) {
                     // Tapping a planet pushes a DetailKey carrying THAT item's id.
                     onOpen = { itemId -> backStack.add(DetailKey(itemId)) },
                     // The on-screen back button pops one level (back to categories).
-                    onBack = { backStack.removeLastOrNull() }
+                    onBack = { backStack.removeLastOrNull() },
+                    onClearFavorites = { favoritesViewModel.clearFavorites() }
                 )
             }
             // LEVEL 3 — when a DetailKey is on top, show that one planet's detail.
@@ -343,6 +344,28 @@ fun AppNavigation(modifier: Modifier = Modifier) {
 // ===========================================================================
 
 /**
+ * CategoriesRoute (LEVEL 1, STATEFUL) — bridges the [favoritesViewModel] to the
+ * stateless [CategoriesScreen]. It OBSERVES the favorites set and passes a plain
+ * count down.
+ */
+@Composable
+fun CategoriesRoute(
+    categories: List<Category>,
+    favoritesViewModel: FavoritesViewModel,
+    onOpen: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    // Subscribe to the SAME StateFlow the other screens observe.
+    val favorites by favoritesViewModel.favorites.collectAsStateWithLifecycle()
+    CategoriesScreen(
+        categories = categories,
+        favoriteCount = favorites.size,   // the screen needs only the COUNT
+        onOpen = onOpen,
+        modifier = modifier,
+    )
+}
+
+/**
  * ItemsRoute (LEVEL 2, STATEFUL) — bridges the [favoritesViewModel] to the
  * stateless [ItemsScreen]. It OBSERVES the favorites set and passes a plain
  * `Set<Int>` down so the list can mark favorited rows with a ★.
@@ -354,6 +377,7 @@ fun ItemsRoute(
     favoritesViewModel: FavoritesViewModel,
     onOpen: (Int) -> Unit,
     onBack: () -> Unit,
+    onClearFavorites: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Log.d("LT", "Entered ItemsRoute")
@@ -372,14 +396,18 @@ fun ItemsRoute(
     //        so X reads as the plain value directly (no .value). Reading X also registers this
     //        composable as a reader, which is what makes Compose recompose it on the next emit.
     val favorites by favoritesViewModel.favorites.collectAsStateWithLifecycle()
+    val visited by favoritesViewModel.visited.collectAsStateWithLifecycle()
 
     // Hand the stateless screen plain data + callbacks only.
     ItemsScreen(
         category = category,
         items = items,
         favoriteIds = favorites,
+        visitedIds = visited,
         onOpen = onOpen,
+        onToggleFavorite = { id -> favoritesViewModel.toggleFavorite(id) },
         onBack = onBack,
+        onClearFavorites = onClearFavorites,
         modifier = modifier,
     )
 }
@@ -397,6 +425,11 @@ fun DetailRoute(
     modifier: Modifier = Modifier,
 ) {
     Log.d("LT", "Entered DetailRoute")
+    // Record the visit ONCE per planet shown (not on every recomposition).
+    LaunchedEffect(item.id) {
+        favoritesViewModel.markVisited(item.id)
+    }
+
     // Observe the whole favorites set (lifecycle-aware), then derive the single
     // boolean this screen cares about: is THIS item's id in the set?
     val favorites by favoritesViewModel.favorites.collectAsStateWithLifecycle()
@@ -422,13 +455,15 @@ fun DetailRoute(
  * ViewModels. It only renders the categories it's given and reports taps via
  * [onOpen]. That keeps it reusable and easy to preview/test.
  *
- * @param categories the rows to render.
- * @param onOpen     invoked with a category's id when its row is tapped.
- * @param modifier   optional layout modifier supplied by the caller.
+ * @param categories    the rows to render.
+ * @param favoriteCount total number of items currently favorited.
+ * @param onOpen        invoked with a category's id when its row is tapped.
+ * @param modifier      optional layout modifier supplied by the caller.
  */
 @Composable
 fun CategoriesScreen(
     categories: List<Category>,
+    favoriteCount: Int,
     onOpen: (Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -436,6 +471,15 @@ fun CategoriesScreen(
     // LazyColumn is the Compose equivalent of a RecyclerView: it only composes
     // and lays out the rows currently visible on screen, so long lists stay fast.
     LazyColumn(modifier = modifier.fillMaxSize()) {
+        // Show the live count of favorites at the top of the list.
+        item {
+            Text(
+                text = "★ $favoriteCount favorited so far",
+                style = MaterialTheme.typography.titleMedium,
+                modifier = Modifier.padding(16.dp)
+            )
+            HorizontalDivider()
+        }
         // `items(categories) { ... }` emits one block of UI per element.
         items(categories) { category ->                    // draw one row per category
             Column(
@@ -474,8 +518,11 @@ fun CategoriesScreen(
  * @param category    the category whose items are being shown (used for the header).
  * @param items       the items belonging to [category].
  * @param favoriteIds the ids currently favorited (drives the ★ indicator).
+ * @param visitedIds  the ids of planets already visited.
  * @param onOpen      invoked with an item's id when its row is tapped.
+ * @param onToggleFavorite invoked with an item's id when its star is tapped.
  * @param onBack      invoked when the user taps "Back to categories".
+ * @param onClearFavorites invoked when the user taps "Clear favorites".
  * @param modifier    optional layout modifier supplied by the caller.
  */
 @Composable
@@ -483,8 +530,11 @@ fun ItemsScreen(
     category: Category,
     items: List<Item>,
     favoriteIds: Set<Int>,
+    visitedIds: Set<Int>,
     onOpen: (Int) -> Unit,
+    onToggleFavorite: (Int) -> Unit,
     onBack: () -> Unit,
+    onClearFavorites: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
 
@@ -501,6 +551,11 @@ fun ItemsScreen(
             Button(onClick = onBack) {                      // pop back to categories
                 Text("Back to categories")
             }
+            Spacer(modifier = Modifier.height(8.dp))
+            // Button to clear all favorited items.
+            Button(onClick = onClearFavorites) {
+                Text("Clear favorites")
+            }
         }
         HorizontalDivider()                                 // separates header from the list
 
@@ -515,17 +570,28 @@ fun ItemsScreen(
                         .clickable { onOpen(item.id) }      // whole row tappable -> open detail
                         .padding(16.dp)
                 ) {
-                    Column {
-                        Text(text = item.title, style = MaterialTheme.typography.titleMedium)
+                    Column(modifier = Modifier.weight(1f)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(text = item.title, style = MaterialTheme.typography.titleMedium)
+                            if (item.id in visitedIds) {
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "· visited",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.secondary
+                                )
+                            }
+                        }
                         Text(text = item.blurb, style = MaterialTheme.typography.bodyMedium)
                     }
-                    // Favorite indicator: show a ★ only when the ViewModel-owned
-                    // favorites set contains this item's id. Recomposes the instant
-                    // the set changes, because favoriteIds is observed upstream.
-                    if (item.id in favoriteIds) {
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(text = "★", style = MaterialTheme.typography.titleMedium)
-                    }
+                    // ALWAYS render the star; ★ when favorited, ☆ when not. Its own clickable
+                    // "shadows" the row's — Compose delivers the tap to the innermost handler,
+                    // so tapping the star toggles WITHOUT navigating.
+                    Text(
+                        text = if (item.id in favoriteIds) "★" else "☆",
+                        style = MaterialTheme.typography.titleMedium,
+                        modifier = Modifier.clickable { onToggleFavorite(item.id) },
+                    )
                 }
                 HorizontalDivider()
             }
@@ -638,7 +704,7 @@ fun DetailScreen(
 //@Composable
 //fun CategoriesScreenPreview() {
 //    NavViewModelStateTheme {
-//        CategoriesScreen(categories = sampleCategories, onOpen = {})
+//        CategoriesScreen(categories = sampleCategories, favoriteCount = 2, onOpen = {})
 //    }
 //}
 //
@@ -659,8 +725,11 @@ fun DetailScreen(
 //            category = category,
 //            items = itemsInCategory(category.id),           // resolve this category's planets
 //            favoriteIds = setOf(1, 5),                      // plain state — no viewModel() in previews
+//            visitedIds = setOf(1),                          // sample visited state
 //            onOpen = {},
+//            onToggleFavorite = {},
 //            onBack = {},
+//            onClearFavorites = {},
 //        )
 //    }
 //}
